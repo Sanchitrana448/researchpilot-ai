@@ -81,7 +81,8 @@ def run_research(index: Index, question: str, top_k: int = 6, rerank: bool | Non
     t0 = time.time()
 
     # 1-2. Planner: decompose into sub-questions
-    sub_questions = llm.decompose_question(question)
+    llm_failures: List[str] = []
+    sub_questions = llm.decompose_question(question, failures=llm_failures)
 
     # 3-4. Retrieval: gather + rank evidence per sub-question, then merge/dedupe
     # Topic gate on the user's own question. Sub-questions add coverage but
@@ -127,7 +128,18 @@ def run_research(index: Index, question: str, top_k: int = 6, rerank: bool | Non
         )
 
     # 9-10. Synthesis: cited narrative answer
-    answer = llm.synthesize_report(question, labeled_evidence)
+    answer = llm.synthesize_report(question, labeled_evidence, failures=llm_failures)
+    if not llm.llm_available():
+        llm_mode = "offline_extractive"
+    elif any(f.startswith("synthesis") for f in llm_failures):
+        # The answer text came from the extractive fallback, not the model.
+        llm_mode = "fallback_extractive"
+    else:
+        llm_mode = "live"
+    if llm_failures:
+        uncertainty_notes.append(
+            "The LLM call failed for " + ", ".join(llm_failures) + "; the offline fallback was used instead."
+        )
 
     # 11. Citation validator: every [Sx] cited in answer must exist in evidence
     cited_ids = set(re.findall(r"\[(S\d+)\]", answer))
@@ -145,7 +157,7 @@ def run_research(index: Index, question: str, top_k: int = 6, rerank: bool | Non
         "citations_used": len(cited_ids),
         "citation_coverage": round(len(cited_ids) / max(1, len(labeled_evidence)), 2),
         "invalid_citations": len(invalid_citations),
-        "llm_mode": "live" if llm.llm_available() else "offline_extractive",
+        "llm_mode": llm_mode,
         "retrieval_mode": "dense+rerank"
         if ((reranker.ENABLED and reranker.AVAILABLE) if rerank is None else rerank)
         else "dense",

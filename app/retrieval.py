@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 import uuid
 from dataclasses import dataclass
 from typing import List, Optional
@@ -49,6 +50,11 @@ TOPIC_GATE = float(os.getenv("TOPIC_GATE", "0.55"))
 # documents all clear the absolute floor, so without this a question about
 # one subtopic pulls in every document from the same field as "evidence".
 RELATIVE_MARGIN = float(os.getenv("RELATIVE_MARGIN", "0.15"))
+# The index lives in memory and the public demo shares one corpus between all
+# visitors, so cap it. A chunk is a 1.5 KB vector plus ~1.3 KB of text, so
+# 5,000 chunks is a few tens of MB, which fits next to the ~360 MB the app
+# already uses on Render's 512 MB free tier.
+MAX_CHUNKS = int(os.getenv("MAX_CHUNKS", "5000"))
 
 
 @dataclass
@@ -147,6 +153,10 @@ class RerankUnavailable(RuntimeError):
     pass
 
 
+class CorpusFull(RuntimeError):
+    pass
+
+
 def _sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-x))
 
@@ -154,28 +164,41 @@ def _sigmoid(x: float) -> float:
 class Index:
     """In-memory two-stage retrieval index."""
 
-    def __init__(self):
+    def __init__(self, max_chunks: int = MAX_CHUNKS):
         self.documents: dict[str, Document] = {}
         self.chunks: List[Chunk] = []
+        self.max_chunks = max_chunks
         self._vectors = VectorStore()
+        # FastAPI runs sync endpoints in a thread pool. Without this, two
+        # uploads at once can both read the same len(self.chunks) and give
+        # their vectors the same Qdrant ids, so a hit points at the wrong chunk.
+        self._write_lock = threading.Lock()
 
     def add_document(self, text: str, source: str) -> Document:
         doc_id = str(uuid.uuid4())[:8]
         doc = Document(id=doc_id, source=source, text=text, quality_score=score_source_quality(source))
-        self.documents[doc_id] = doc
-        seen_hashes = {hash(c.text) for c in self.chunks}
-        first_new = len(self.chunks)
-        for i, ctext in enumerate(chunk_text(text)):
-            h = hash(ctext)
-            # Same passage in two documents is one piece of evidence, not two.
-            # Indexing it twice would let it corroborate itself downstream.
-            if h in seen_hashes:
-                continue
-            seen_hashes.add(h)
-            self.chunks.append(Chunk(id=f"{doc_id}-{i}", doc_id=doc_id, source=source, text=ctext))
-        # Only new chunks are embedded; existing vectors stay valid.
-        new = self.chunks[first_new:]
-        self._vectors.add(first_new, embeddings.embed_documents([c.text for c in new]))
+        with self._write_lock:
+            seen_hashes = {hash(c.text) for c in self.chunks}
+            new: List[Chunk] = []
+            for i, ctext in enumerate(chunk_text(text)):
+                h = hash(ctext)
+                # Same passage in two documents is one piece of evidence, not two.
+                # Indexing it twice would let it corroborate itself downstream.
+                if h in seen_hashes:
+                    continue
+                seen_hashes.add(h)
+                new.append(Chunk(id=f"{doc_id}-{i}", doc_id=doc_id, source=source, text=ctext))
+            if len(self.chunks) + len(new) > self.max_chunks:
+                raise CorpusFull(
+                    f"The corpus is full ({len(self.chunks)} of {self.max_chunks} chunks); "
+                    f"this document would add {len(new)} more."
+                )
+            # Embed and store first, then record the chunks, so a failure part
+            # way through leaves the index exactly as it was.
+            # Only new chunks are embedded; existing vectors stay valid.
+            self._vectors.add(len(self.chunks), embeddings.embed_documents([c.text for c in new]))
+            self.chunks.extend(new)
+            self.documents[doc_id] = doc
         return doc
 
     def is_on_topic(self, question: str) -> bool:
@@ -233,6 +256,7 @@ class Index:
         return {
             "documents": len(self.documents),
             "chunks": len(self.chunks),
+            "max_chunks": self.max_chunks,
             "embedding_model": embeddings.MODEL_NAME,
             "vector_store": self._vectors.backend,
             "reranker": reranker.MODEL_NAME,

@@ -138,11 +138,19 @@ const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const ICON_OK = '<svg width="30" height="30" viewBox="0 0 26 26" aria-hidden="true"><circle cx="13" cy="13" r="12" fill="currentColor" opacity=".18"/><path d="M7.5 13.4l3.9 3.9 7.2-8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const ICON_BAD = '<svg width="30" height="30" viewBox="0 0 26 26" aria-hidden="true"><circle cx="13" cy="13" r="12" fill="currentColor" opacity=".18"/><path d="M8.5 8.5l9 9M17.5 8.5l-9 9" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
 
+// FastAPI sends a string detail for HTTPException and a list for validation errors.
+function errorText(data){
+  const d = data && data.detail;
+  if(typeof d === 'string') return d;
+  if(Array.isArray(d) && d.length) return d.map(e => `${(e.loc||[]).slice(1).join('.')}: ${e.msg}`).join('\n');
+  return 'Something went wrong';
+}
 async function loadSample(){
   const btn = document.getElementById('sampleBtn'); btn.disabled = true; btn.innerText = 'Loading sample...';
   try{
     const res = await fetch(API+'/sample', {method:'POST'});
     const data = await res.json();
+    if(!res.ok){ alert(errorText(data)); return; }
     document.getElementById('status').innerText = `Corpus: ${data.documents} document(s), ${data.chunks} chunk(s).`;
     document.getElementById('question').value = SAMPLE_QUESTION;
     await ask();
@@ -154,6 +162,7 @@ async function ingestText(){
   if(!text.trim()) return;
   const res = await fetch(API+'/ingest/text', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text, source})});
   const data = await res.json();
+  if(!res.ok){ alert(errorText(data)); return; }
   document.getElementById('status').innerText = `Corpus: ${data.documents} document(s), ${data.chunks} chunk(s).`;
   document.getElementById('docText').value='';
 }
@@ -163,6 +172,7 @@ async function ingestFile(){
   const fd = new FormData(); fd.append('file', f);
   const res = await fetch(API+'/ingest/file', {method:'POST', body: fd});
   const data = await res.json();
+  if(!res.ok){ alert(errorText(data)); return; }
   document.getElementById('status').innerText = `Corpus: ${data.documents} document(s), ${data.chunks} chunk(s).`;
 }
 async function ask(){
@@ -172,7 +182,7 @@ async function ask(){
   try{
     const res = await fetch(API+'/research', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({question})});
     const data = await res.json();
-    if(!res.ok){ alert(data.detail || 'Error'); return; }
+    if(!res.ok){ alert(errorText(data)); return; }
     render(data, question);
   } finally { btn.disabled=false; btn.innerText='Run research'; }
 }

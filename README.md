@@ -9,7 +9,7 @@ Live: https://researchpilot-ai-yw7y.onrender.com
 
 Ask a research question against a set of documents and get back an answer where every claim points to a specific passage. If the evidence is thin or the sources disagree, it says so instead of papering over it.
 
-Works with no API key at all. Without one it falls back to extractive synthesis, which stitches together retrieved passages with citations rather than generating prose. Set `OPENAI_API_KEY` and it switches to LLM synthesis on the next request, no code change.
+Works with no API key at all. Without one it falls back to extractive synthesis, which stitches together retrieved passages with citations rather than generating prose. Set `OPENAI_API_KEY` and it switches to LLM synthesis on the next request, no code change. If an LLM call fails, that request falls back to extractive mode and says so: `llm_mode` becomes `fallback_extractive` and the failure is listed in `uncertainty_notes`.
 
 ## Screenshots
 
@@ -69,6 +69,8 @@ docker run -p 8000:8000 researchpilot
 
 Swagger docs at `/docs`.
 
+The demo is public and every visitor shares one in-memory corpus, so the API sets limits (each can be changed with an environment variable): uploads up to 5 MB and 200,000 characters of text (`MAX_UPLOAD_BYTES`, `MAX_TEXT_CHARS`), at most 5,000 chunks in the corpus (`MAX_CHUNKS`, a full corpus returns 409), the 200 most recent results kept (`MAX_RESULTS`), and `top_k` between 1 and 20.
+
 ## Retrieval details
 
 **Vector search, measured on a public benchmark.** Every chunk is embedded once at ingest with [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) (384 dimensions, quantised ONNX on CPU) and stored in a [Qdrant](https://qdrant.tech/) collection. A question is embedded with BGE's retrieval instruction and matched by cosine similarity.
@@ -99,7 +101,9 @@ Two more things that aren't obvious from the endpoint list:
 pytest tests/ -v
 ```
 
-Fifteen tests: chunk windowing and overlap, index add/search, duplicate deduplication, the full offline pipeline end to end, the zero-document case (which should return no evidence and refuse to answer, not hallucinate), the sample endpoint being idempotent, every eval question retrieving its expected source with zero invalid citations, the contradiction critic ignoring stopword-only overlap, vector search finding a reworded question that shares no words with its passage, off-topic questions retrieving nothing, the re-ranker adding its score, the API reporting the models and honouring the `rerank` flag, re-ranking being refused where memory does not allow it, and off-topic questions returning no evidence through the full pipeline.
+Twenty-eight tests. The first fifteen cover chunk windowing and overlap, index add/search, duplicate deduplication, the full offline pipeline end to end, the zero-document case (which should return no evidence and refuse to answer, not hallucinate), the sample endpoint being idempotent, every eval question retrieving its expected source with zero invalid citations, the contradiction critic ignoring stopword-only overlap, vector search finding a reworded question that shares no words with its passage, off-topic questions retrieving nothing, the re-ranker adding its score, the API reporting the models and honouring the `rerank` flag, re-ranking being refused where memory does not allow it, and off-topic questions returning no evidence through the full pipeline.
+
+The other thirteen, in `tests/test_limits.py`, run without downloading any model. They cover the API limits above, the corpus staying unchanged when a document is rejected or embedding fails, an LLM failure being reported rather than hidden, and twelve uploads at once keeping every vector matched to its own chunk. Before ingest was locked, that last case pointed 7 of the 12 chunks at the wrong vector.
 
 ## Evaluation
 
@@ -118,6 +122,7 @@ python eval/run_eval.py       # pipeline eval + paraphrase check, writes RESULTS
 - The topic gate and similarity floors were chosen on a small hand-written set (the gap between on-topic and off-topic scores there is narrow: 0.57 vs 0.52), so an unusual off-topic question can still slip through or a loosely worded real one be refused.
 - The contradiction detector is a negation heuristic: it looks for evidence pairs sharing 6+ terms where one contains a negation word and the other doesn't. It catches blunt "X causes Y" vs "X does not cause Y" pairs and nothing subtler. It's deliberately tuned to be quiet rather than thorough, since a noisy critic is worse than none.
 - The index is in-memory. Restart and the corpus is gone; Qdrant's server mode would fix that with a constructor change.
+- All visitors to the demo share one corpus, so anything uploaded is visible to everyone, and once it reaches the chunk limit new uploads are refused until the service restarts. Ingest is also serialised by a lock, so uploads wait for each other.
 - The contradiction critic once flagged pairs that only shared words like "a", "and" and "of"; the eval caught it and it now counts content words only.
 - Source-quality scoring is a hardcoded domain list, not a real model.
 

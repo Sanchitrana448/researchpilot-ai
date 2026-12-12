@@ -2,20 +2,22 @@ from __future__ import annotations
 
 import io
 import logging
+import os
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 
 from . import embeddings, llm, reranker
 from .agents import ResearchResult, run_research
-from .retrieval import Index, RerankUnavailable
+from .retrieval import CorpusFull, Index, RerankUnavailable
 from .sample_data import SAMPLE_DOCS
 
 logging.basicConfig(level=logging.INFO)
@@ -40,20 +42,26 @@ app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
 
+# Limits for the public demo, which anyone can reach without signing in.
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
+MAX_TEXT_CHARS = int(os.getenv("MAX_TEXT_CHARS", "200000"))
+MAX_RESULTS = int(os.getenv("MAX_RESULTS", "200"))
+
 INDEX = Index()
-RESULTS: dict[str, ResearchResult] = {}
+# Oldest results are dropped past MAX_RESULTS so memory stays bounded.
+RESULTS: "OrderedDict[str, ResearchResult]" = OrderedDict()
 
 STATIC_DIR = Path(__file__).parent.parent / "frontend"
 
 
 class IngestTextRequest(BaseModel):
-    text: str
-    source: str = "user-provided-text"
+    text: str = Field(max_length=MAX_TEXT_CHARS)
+    source: str = Field("user-provided-text", max_length=200)
 
 
 class ResearchRequest(BaseModel):
-    question: str
-    top_k: int = 6
+    question: str = Field(max_length=1000)
+    top_k: int = Field(6, ge=1, le=20)
     # Cross-encoder re-ranking for this request; omit for the server default (off).
     rerank: Optional[bool] = None
 
@@ -67,15 +75,27 @@ def health():
 def ingest_text(req: IngestTextRequest):
     if not req.text.strip():
         raise HTTPException(400, "text must not be empty")
-    doc = INDEX.add_document(req.text, req.source)
+    return _add(req.text, req.source)
+
+
+def _add(text: str, source: str) -> dict:
+    try:
+        doc = INDEX.add_document(text, source)
+    except CorpusFull as e:
+        raise HTTPException(409, str(e))
     return {"doc_id": doc.id, "source": doc.source, "quality_score": doc.quality_score, **INDEX.stats()}
 
 
 @app.post("/ingest/file")
 async def ingest_file(file: UploadFile = File(...)):
-    content = await file.read()
+    # Starlette has already spooled the upload to a temp file; reading one
+    # byte past the limit rejects an oversized one without loading it into memory.
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"File is larger than the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+    filename = (file.filename or "upload.txt")[:200]
     text = ""
-    if file.filename.lower().endswith(".pdf"):
+    if filename.lower().endswith(".pdf"):
         try:
             from pypdf import PdfReader
 
@@ -88,16 +108,19 @@ async def ingest_file(file: UploadFile = File(...)):
 
     if not text.strip():
         raise HTTPException(400, "No extractable text found in file")
+    # A small PDF can still expand to a lot of text.
+    if len(text) > MAX_TEXT_CHARS:
+        raise HTTPException(413, f"File contains more than {MAX_TEXT_CHARS:,} characters of text")
 
-    doc = INDEX.add_document(text, file.filename)
-    return {"doc_id": doc.id, "source": doc.source, "quality_score": doc.quality_score, **INDEX.stats()}
+    # Embedding is slow and waits on the ingest lock; keep it off the event loop.
+    return await run_in_threadpool(_add, text, filename)
 
 
 @app.post("/sample")
 def load_sample():
     """Ingest the built-in demo corpus. Duplicate chunks are dropped, so it is safe to call repeatedly."""
     for d in SAMPLE_DOCS:
-        INDEX.add_document(d["text"], d["source"])
+        _add(d["text"], d["source"])
     return INDEX.stats()
 
 
@@ -117,6 +140,8 @@ def research(req: ResearchRequest):
     except RerankUnavailable as e:
         raise HTTPException(400, str(e))
     RESULTS[result.id] = result
+    while len(RESULTS) > MAX_RESULTS:
+        RESULTS.popitem(last=False)
     return asdict(result)
 
 
