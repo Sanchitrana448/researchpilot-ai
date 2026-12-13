@@ -100,3 +100,21 @@ def test_malformed_or_unknown_cookie_gets_a_fresh_session(bad):
     store = SessionStore()
     sid, _, created = store.get_or_create(bad)
     assert created and sid != bad
+
+
+def test_sample_is_all_or_nothing_when_the_corpus_is_nearly_full(monkeypatch):
+    from app.sample_data import SAMPLE_DOCS
+
+    monkeypatch.setattr(retrieval, "MAX_CHUNKS", 2)
+    client = _visitor()
+    r = client.post("/sample")
+    assert r.status_code == 409 and "room" in r.json()["detail"]
+    assert client.get("/corpus/stats").json()["chunks"] == 0
+    assert len(SAMPLE_DOCS) > 2
+
+
+def test_sample_reload_is_allowed_when_it_adds_nothing_new(monkeypatch):
+    client = _visitor()
+    first = client.post("/sample").json()
+    monkeypatch.setattr(retrieval, "MAX_CHUNKS", first["chunks"])  # now exactly full
+    assert client.post("/sample").status_code == 200

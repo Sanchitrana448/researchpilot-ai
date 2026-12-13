@@ -131,6 +131,14 @@ async def ingest_file(file: UploadFile = File(...), session: Session = Depends(c
 @app.post("/sample")
 def load_sample(session: Session = Depends(current_session)):
     """Ingest the built-in demo corpus. Duplicate chunks are dropped, so it is safe to call repeatedly."""
+    # All or nothing: without this check a nearly full corpus took some sample
+    # documents and then refused the rest, leaving half a sample behind.
+    index = session.index
+    needed = index.new_chunk_count([d["text"] for d in SAMPLE_DOCS])
+    if len(index.chunks) + needed > index.max_chunks:
+        raise HTTPException(
+            409, f"Not enough room for the sample ({len(index.chunks)} of {index.max_chunks} chunks used; it needs {needed})."
+        )
     for d in SAMPLE_DOCS:
         _add(session, d["text"], d["source"])
     return session.index.stats()

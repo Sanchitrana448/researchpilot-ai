@@ -202,6 +202,18 @@ class Index:
             self.documents[doc_id] = doc
         return doc
 
+    def new_chunk_count(self, texts: List[str]) -> int:
+        """How many chunks these texts would add, after deduplication."""
+        seen = {hash(c.text) for c in self.chunks}
+        count = 0
+        for text in texts:
+            for ctext in chunk_text(text):
+                h = hash(ctext)
+                if h not in seen:
+                    seen.add(h)
+                    count += 1
+        return count
+
     def is_on_topic(self, question: str) -> bool:
         """True if the question's best match clears TOPIC_GATE."""
         if not self.chunks:

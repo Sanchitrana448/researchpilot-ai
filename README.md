@@ -100,14 +100,15 @@ Two more things that aren't obvious from the endpoint list:
 ## Tests
 
 ```bash
+pip install -r requirements-dev.txt   # adds pytest
 pytest tests/ -v
 ```
 
-Forty tests. The first fifteen cover chunk windowing and overlap, index add/search, duplicate deduplication, the full offline pipeline end to end, the zero-document case (which should return no evidence and refuse to answer, not hallucinate), the sample endpoint being idempotent, every eval question retrieving its expected source with zero invalid citations, the contradiction critic ignoring stopword-only overlap, vector search finding a reworded question that shares no words with its passage, off-topic questions retrieving nothing, the re-ranker adding its score, the API reporting the models and honouring the `rerank` flag, re-ranking being refused where memory does not allow it, and off-topic questions returning no evidence through the full pipeline.
+Forty-two tests. The first fifteen cover chunk windowing and overlap, index add/search, duplicate deduplication, the full offline pipeline end to end, the zero-document case (which should return no evidence and refuse to answer, not hallucinate), the sample endpoint being idempotent, every eval question retrieving its expected source with zero invalid citations, the contradiction critic ignoring stopword-only overlap, vector search finding a reworded question that shares no words with its passage, off-topic questions retrieving nothing, the re-ranker adding its score, the API reporting the models and honouring the `rerank` flag, re-ranking being refused where memory does not allow it, and off-topic questions returning no evidence through the full pipeline.
 
 The other thirteen, in `tests/test_limits.py`, run without downloading any model. They cover the API limits above, the corpus staying unchanged when a document is rejected or embedding fails, an LLM failure being reported rather than hidden, and twelve uploads at once keeping every vector matched to its own chunk. Before ingest was locked, that last case pointed 7 of the 12 chunks at the wrong vector.
 
-The last twelve, in `tests/test_sessions.py`, also run offline: two visitors never seeing each other's uploads or results, one full corpus not blocking another visitor, `/health` not creating a session, the least recently used session being dropped at the cap, idle sessions expiring, and malformed or unknown cookies getting a fresh session.
+The last twelve, in `tests/test_sessions.py`, also run offline: two visitors never seeing each other's uploads or results, one full corpus not blocking another visitor, `/health` not creating a session, the least recently used session being dropped at the cap, idle sessions expiring, malformed or unknown cookies getting a fresh session, and `/sample` loading all of the sample or none of it when a session is nearly full.
 
 ## Evaluation
 
