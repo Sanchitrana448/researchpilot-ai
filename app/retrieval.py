@@ -50,11 +50,11 @@ TOPIC_GATE = float(os.getenv("TOPIC_GATE", "0.55"))
 # documents all clear the absolute floor, so without this a question about
 # one subtopic pulls in every document from the same field as "evidence".
 RELATIVE_MARGIN = float(os.getenv("RELATIVE_MARGIN", "0.15"))
-# The index lives in memory and the public demo shares one corpus between all
-# visitors, so cap it. A chunk is a 1.5 KB vector plus ~1.3 KB of text, so
-# 5,000 chunks is a few tens of MB, which fits next to the ~360 MB the app
-# already uses on Render's 512 MB free tier.
-MAX_CHUNKS = int(os.getenv("MAX_CHUNKS", "5000"))
+# Each demo visitor gets their own in-memory index (app/sessions.py), so this
+# cap is per session. A chunk is a 1.5 KB vector plus ~1.3 KB of text, so 500
+# chunks is about 1.5 MB, and 30 sessions fit next to the ~360 MB the models
+# take on a 512 MB instance.
+MAX_CHUNKS = int(os.getenv("MAX_CHUNKS", "500"))
 
 
 @dataclass
@@ -119,6 +119,7 @@ class VectorStore:
     """
 
     COLLECTION = "chunks"
+    BACKEND = "qdrant (in-memory)"
 
     def __init__(self, dim: int = embeddings.DIM):
         from qdrant_client import QdrantClient, models
@@ -129,7 +130,7 @@ class VectorStore:
             self.COLLECTION,
             vectors_config=models.VectorParams(size=dim, distance=models.Distance.COSINE),
         )
-        self.backend = "qdrant (in-memory)"
+        self.backend = self.BACKEND
 
     def add(self, start_id: int, vectors: np.ndarray) -> None:
         if len(vectors) == 0:
@@ -164,10 +165,10 @@ def _sigmoid(x: float) -> float:
 class Index:
     """In-memory two-stage retrieval index."""
 
-    def __init__(self, max_chunks: int = MAX_CHUNKS):
+    def __init__(self, max_chunks: Optional[int] = None):
         self.documents: dict[str, Document] = {}
         self.chunks: List[Chunk] = []
-        self.max_chunks = max_chunks
+        self.max_chunks = MAX_CHUNKS if max_chunks is None else max_chunks
         self._vectors = VectorStore()
         # FastAPI runs sync endpoints in a thread pool. Without this, two
         # uploads at once can both read the same len(self.chunks) and give
@@ -257,9 +258,16 @@ class Index:
             "documents": len(self.documents),
             "chunks": len(self.chunks),
             "max_chunks": self.max_chunks,
-            "embedding_model": embeddings.MODEL_NAME,
-            "vector_store": self._vectors.backend,
-            "reranker": reranker.MODEL_NAME,
-            "rerank_available": reranker.AVAILABLE,
-            "rerank_by_default": reranker.ENABLED and reranker.AVAILABLE,
+            **backend_info(),
         }
+
+
+def backend_info() -> dict:
+    """Models and store in use; the same for every session."""
+    return {
+        "embedding_model": embeddings.MODEL_NAME,
+        "vector_store": VectorStore.BACKEND,
+        "reranker": reranker.MODEL_NAME,
+        "rerank_available": reranker.AVAILABLE,
+        "rerank_by_default": reranker.ENABLED and reranker.AVAILABLE,
+    }

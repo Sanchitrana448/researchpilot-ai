@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from app import embeddings, llm, main
+from app import embeddings, llm, main, retrieval, sessions
 from app.agents import ResearchResult, run_research
 from app.retrieval import CorpusFull, Index
 
@@ -37,8 +37,7 @@ def fake_embeddings(monkeypatch):
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setattr(main, "INDEX", Index())
-    monkeypatch.setattr(main, "RESULTS", type(main.RESULTS)())
+    monkeypatch.setattr(main, "SESSIONS", sessions.SessionStore())
     return TestClient(main.app)
 
 
@@ -89,7 +88,7 @@ def test_failed_embedding_leaves_index_unchanged(monkeypatch):
 
 
 def test_full_corpus_returns_409(client, monkeypatch):
-    monkeypatch.setattr(main, "INDEX", Index(max_chunks=1))
+    monkeypatch.setattr(retrieval, "MAX_CHUNKS", 1)
     assert client.post("/ingest/text", json={"text": _doc(1)}).status_code == 200
     r = client.post("/ingest/text", json={"text": _doc(2)})
     assert r.status_code == 409
@@ -122,7 +121,7 @@ def test_out_of_range_top_k_is_rejected(client, top_k):
 
 
 def test_stored_results_are_capped_oldest_first(client, monkeypatch):
-    monkeypatch.setattr(main, "MAX_RESULTS", 2)
+    monkeypatch.setattr(sessions, "MAX_RESULTS", 2)
     counter = iter(range(100))
 
     def stub(index, question, top_k, rerank):

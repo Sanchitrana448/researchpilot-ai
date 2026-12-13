@@ -3,22 +3,22 @@ from __future__ import annotations
 import io
 import logging
 import os
-from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from . import embeddings, llm, reranker
-from .agents import ResearchResult, run_research
-from .retrieval import CorpusFull, Index, RerankUnavailable
+from .agents import run_research
+from .retrieval import CorpusFull, RerankUnavailable, backend_info
 from .sample_data import SAMPLE_DOCS
+from .sessions import COOKIE_NAME, Session, SessionStore
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("researchpilot")
@@ -45,11 +45,18 @@ app.add_middleware(
 # Limits for the public demo, which anyone can reach without signing in.
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
 MAX_TEXT_CHARS = int(os.getenv("MAX_TEXT_CHARS", "200000"))
-MAX_RESULTS = int(os.getenv("MAX_RESULTS", "200"))
 
-INDEX = Index()
-# Oldest results are dropped past MAX_RESULTS so memory stays bounded.
-RESULTS: "OrderedDict[str, ResearchResult]" = OrderedDict()
+# One corpus and result history per visitor, keyed by the rp_session cookie.
+SESSIONS = SessionStore()
+
+
+def current_session(request: Request, response: Response) -> Session:
+    sid, session, created = SESSIONS.get_or_create(request.cookies.get(COOKIE_NAME))
+    if created:
+        # The id only selects a demo corpus, so it carries no privileges; httponly
+        # and SameSite=Lax keep it out of scripts and cross-site requests anyway.
+        response.set_cookie(COOKIE_NAME, sid, httponly=True, samesite="lax", max_age=7 * 24 * 3600)
+    return session
 
 STATIC_DIR = Path(__file__).parent.parent / "frontend"
 
@@ -68,26 +75,31 @@ class ResearchRequest(BaseModel):
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
-    return {"status": "ok", "llm_mode": "live" if llm.llm_available() else "offline_extractive", **INDEX.stats()}
+    return {
+        "status": "ok",
+        "llm_mode": "live" if llm.llm_available() else "offline_extractive",
+        "active_sessions": len(SESSIONS),
+        **backend_info(),
+    }
 
 
 @app.post("/ingest/text")
-def ingest_text(req: IngestTextRequest):
+def ingest_text(req: IngestTextRequest, session: Session = Depends(current_session)):
     if not req.text.strip():
         raise HTTPException(400, "text must not be empty")
-    return _add(req.text, req.source)
+    return _add(session, req.text, req.source)
 
 
-def _add(text: str, source: str) -> dict:
+def _add(session: Session, text: str, source: str) -> dict:
     try:
-        doc = INDEX.add_document(text, source)
+        doc = session.index.add_document(text, source)
     except CorpusFull as e:
         raise HTTPException(409, str(e))
-    return {"doc_id": doc.id, "source": doc.source, "quality_score": doc.quality_score, **INDEX.stats()}
+    return {"doc_id": doc.id, "source": doc.source, "quality_score": doc.quality_score, **session.index.stats()}
 
 
 @app.post("/ingest/file")
-async def ingest_file(file: UploadFile = File(...)):
+async def ingest_file(file: UploadFile = File(...), session: Session = Depends(current_session)):
     # Starlette has already spooled the upload to a temp file; reading one
     # byte past the limit rejects an oversized one without loading it into memory.
     content = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -113,49 +125,47 @@ async def ingest_file(file: UploadFile = File(...)):
         raise HTTPException(413, f"File contains more than {MAX_TEXT_CHARS:,} characters of text")
 
     # Embedding is slow and waits on the ingest lock; keep it off the event loop.
-    return await run_in_threadpool(_add, text, filename)
+    return await run_in_threadpool(_add, session, text, filename)
 
 
 @app.post("/sample")
-def load_sample():
+def load_sample(session: Session = Depends(current_session)):
     """Ingest the built-in demo corpus. Duplicate chunks are dropped, so it is safe to call repeatedly."""
     for d in SAMPLE_DOCS:
-        _add(d["text"], d["source"])
-    return INDEX.stats()
+        _add(session, d["text"], d["source"])
+    return session.index.stats()
 
 
 @app.get("/corpus/stats")
-def corpus_stats():
-    return INDEX.stats()
+def corpus_stats(session: Session = Depends(current_session)):
+    return session.index.stats()
 
 
 @app.post("/research")
-def research(req: ResearchRequest):
+def research(req: ResearchRequest, session: Session = Depends(current_session)):
     if not req.question.strip():
         raise HTTPException(400, "question must not be empty")
-    if INDEX.stats()["documents"] == 0:
-        raise HTTPException(400, "No documents ingested yet. POST /ingest/text or /ingest/file first.")
+    if not session.index.documents:
+        raise HTTPException(400, "No documents ingested yet. POST /sample, /ingest/text or /ingest/file first.")
     try:
-        result = run_research(INDEX, req.question, top_k=req.top_k, rerank=req.rerank)
+        result = run_research(session.index, req.question, top_k=req.top_k, rerank=req.rerank)
     except RerankUnavailable as e:
         raise HTTPException(400, str(e))
-    RESULTS[result.id] = result
-    while len(RESULTS) > MAX_RESULTS:
-        RESULTS.popitem(last=False)
+    session.add_result(result)
     return asdict(result)
 
 
 @app.get("/research/{result_id}")
-def get_research(result_id: str):
-    result = RESULTS.get(result_id)
+def get_research(result_id: str, session: Session = Depends(current_session)):
+    result = session.results.get(result_id)
     if not result:
         raise HTTPException(404, "Result not found")
     return asdict(result)
 
 
 @app.get("/research")
-def list_research():
-    return [{"id": r.id, "question": r.question, "created_at": r.created_at} for r in RESULTS.values()]
+def list_research(session: Session = Depends(current_session)):
+    return [{"id": r.id, "question": r.question, "created_at": r.created_at} for r in session.results.values()]
 
 
 @app.get("/", response_class=HTMLResponse)
