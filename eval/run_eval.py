@@ -64,7 +64,7 @@ def main() -> None:
         out.append(f"| {q} | {e} | {'yes' if h else 'no'} | {c:.2f} | {i} |")
     out += [
         "",
-        "## Reading these numbers honestly",
+        "## Caveats",
         "",
         "- The corpus is small and was written for this demo, so a high hit rate shows the "
         "pipeline works end to end, not that it generalises.",
